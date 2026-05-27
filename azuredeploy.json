@@ -1,0 +1,693 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+  "contentVersion": "1.0.0.0",
+  "metadata": {
+    "_generator": {
+      "name": "bicep",
+      "version": "0.42.1.51946",
+      "templateHash": "14687481866980854816"
+    }
+  },
+  "parameters": {
+    "location": {
+      "type": "string",
+      "defaultValue": "[resourceGroup().location]",
+      "metadata": {
+        "description": "Azure region to deploy into. Must support the chosen GPU SKU."
+      }
+    },
+    "deploymentTier": {
+      "type": "string",
+      "defaultValue": "production",
+      "allowedValues": [
+        "training",
+        "pilot",
+        "production",
+        "cluster"
+      ],
+      "metadata": {
+        "description": "Sizing tier. Training = CPU-only enablement env (~$300/mo, NOT production). Pilot = 2× A100 (~50 CCU). Production = 8× H100 (~500 CCU). Cluster = head + N × 8× H100 workers."
+      }
+    },
+    "clusterWorkerCount": {
+      "type": "int",
+      "defaultValue": 2,
+      "minValue": 1,
+      "maxValue": 8,
+      "metadata": {
+        "description": "Number of vLLM worker VMs (cluster tier only). Each worker is one ND96isr_H100_v5."
+      }
+    },
+    "adminUsername": {
+      "type": "string",
+      "defaultValue": "azureuser",
+      "metadata": {
+        "description": "Linux admin username for SSH into the VMs."
+      }
+    },
+    "adminSshPublicKey": {
+      "type": "string",
+      "metadata": {
+        "description": "SSH public key (ssh-rsa or ssh-ed25519) for the admin user."
+      }
+    },
+    "dnsLabel": {
+      "type": "string",
+      "minLength": 3,
+      "maxLength": 50,
+      "metadata": {
+        "description": "DNS label for the public IP. Final FQDN: <dnsLabel>.<region>.cloudapp.azure.com"
+      }
+    },
+    "hfToken": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Hugging Face access token. Required for Pilot/Production/Cluster (LLaMA download). NOT required for Training tier (Ollama uses its own model registry)."
+      }
+    },
+    "letsencryptEmail": {
+      "type": "string",
+      "metadata": {
+        "description": "Email for Let's Encrypt registration. The deployment requests a TLS cert against the FQDN."
+      }
+    },
+    "apiSecretKey": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional: pre-existing API_SECRET_KEY to use. If blank, a random 64-char key is generated and shown in deployment outputs."
+      }
+    },
+    "repoUrl": {
+      "type": "string",
+      "defaultValue": "https://github.com/helloabacus/abacus-server.git",
+      "metadata": {
+        "description": "Git URL of the abacus-server repo to deploy."
+      }
+    },
+    "repoBranch": {
+      "type": "string",
+      "defaultValue": "main",
+      "metadata": {
+        "description": "Git branch to deploy. The bootstrap clones this branch on the VM and the Custom Script Extension downloads the bootstrap script from it. Defaults to main since the Azure template was merged."
+      }
+    },
+    "githubToken": {
+      "type": "securestring",
+      "defaultValue": "",
+      "metadata": {
+        "description": "Optional: GitHub Personal Access Token with read access to the repo (only needed if the repo is private)."
+      }
+    },
+    "sshSourceAddressPrefix": {
+      "type": "string",
+      "defaultValue": "*",
+      "metadata": {
+        "description": "Optional: restrict SSH (port 22) to this CIDR. Default '*' allows all (recommended: lock down)."
+      }
+    },
+    "llmModel": {
+      "type": "string",
+      "defaultValue": "meta-llama/Llama-3.1-70B-Instruct",
+      "metadata": {
+        "description": "LLM model id served by vLLM (Pilot/Production/Cluster) OR Ollama model tag (Training tier, e.g. phi3:mini, llama3.2:3b, qwen2.5:3b)."
+      }
+    },
+    "maxModelLen": {
+      "type": "int",
+      "defaultValue": 32768,
+      "metadata": {
+        "description": "vLLM --max-model-len, or Ollama context window in Training mode."
+      }
+    },
+    "tags": {
+      "type": "object",
+      "defaultValue": {
+        "application": "abacus-server",
+        "managedBy": "bicep"
+      },
+      "metadata": {
+        "description": "Tag to apply to all resources for cost tracking."
+      }
+    }
+  },
+  "variables": {
+    "copy": [
+      {
+        "name": "workerIpsArray",
+        "count": "[length(range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0)))]",
+        "input": "[format('10.42.2.{0}', add(10, range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex('workerIpsArray')]))]"
+      }
+    ],
+    "tierConfig": {
+      "training": {
+        "gpuVmSize": "Standard_D8s_v6",
+        "gpuCount": 0,
+        "tensorParallelSize": 1,
+        "maxNumSeqs": 4,
+        "dataDiskSizeGiB": 256,
+        "hasHeadNode": false
+      },
+      "pilot": {
+        "gpuVmSize": "Standard_NC48ads_A100_v4",
+        "gpuCount": 2,
+        "tensorParallelSize": 2,
+        "maxNumSeqs": 16,
+        "dataDiskSizeGiB": 1024,
+        "hasHeadNode": false
+      },
+      "production": {
+        "gpuVmSize": "Standard_ND96isr_H100_v5",
+        "gpuCount": 8,
+        "tensorParallelSize": 8,
+        "maxNumSeqs": 64,
+        "dataDiskSizeGiB": 2048,
+        "hasHeadNode": false
+      },
+      "cluster": {
+        "gpuVmSize": "Standard_ND96isr_H100_v5",
+        "gpuCount": 8,
+        "tensorParallelSize": 8,
+        "maxNumSeqs": 128,
+        "dataDiskSizeGiB": 1024,
+        "hasHeadNode": true,
+        "headVmSize": "Standard_D16s_v5",
+        "headDataDiskSizeGiB": 1024
+      }
+    },
+    "cfg": "[variables('tierConfig')[parameters('deploymentTier')]]",
+    "isCluster": "[equals(parameters('deploymentTier'), 'cluster')]",
+    "isTraining": "[equals(parameters('deploymentTier'), 'training')]",
+    "effectiveApiSecretKey": "[if(empty(parameters('apiSecretKey')), uniqueString(resourceGroup().id, deployment().name, 'api-secret'), parameters('apiSecretKey'))]",
+    "fqdn": "[format('{0}.{1}.cloudapp.azure.com', parameters('dnsLabel'), parameters('location'))]",
+    "ubuntuHpcImage": {
+      "publisher": "microsoft-dsvm",
+      "offer": "ubuntu-hpc",
+      "sku": "2204",
+      "version": "latest"
+    },
+    "ubuntuLtsImage": {
+      "publisher": "Canonical",
+      "offer": "ubuntu-24_04-lts",
+      "sku": "server",
+      "version": "latest"
+    },
+    "repoBaseUrl": "[replace(parameters('repoUrl'), '.git', '')]",
+    "hostlessRepo": "[replace(variables('repoBaseUrl'), 'https://', '')]",
+    "tokenizedCloneUrl": "[if(empty(parameters('githubToken')), format('{0}.git', variables('repoBaseUrl')), format('https://x-access-token:{0}@{1}.git', parameters('githubToken'), variables('hostlessRepo')))]",
+    "commonEnv": "[join(createArray(format('export ABACUS_REPO_URL=\"{0}\"', parameters('repoUrl')), format('export ABACUS_REPO_BRANCH=\"{0}\"', parameters('repoBranch')), format('export ABACUS_GITHUB_TOKEN=\"{0}\"', parameters('githubToken')), format('export HF_TOKEN=\"{0}\"', parameters('hfToken')), format('export SERVER_HOSTNAME=\"{0}\"', variables('fqdn')), format('export LETSENCRYPT_EMAIL=\"{0}\"', parameters('letsencryptEmail')), format('export API_SECRET_KEY=\"{0}\"', variables('effectiveApiSecretKey')), format('export LLM_MODEL=\"{0}\"', parameters('llmModel')), format('export MAX_MODEL_LEN=\"{0}\"', parameters('maxModelLen')), format('export LLM_TENSOR_PARALLEL=\"{0}\"', variables('cfg').tensorParallelSize), format('export LLM_MAX_NUM_SEQS=\"{0}\"', variables('cfg').maxNumSeqs), format('export TRAINING_LLM_MODEL=\"{0}\"', parameters('llmModel'))), ' && ')]",
+    "singleVmBootstrapFile": "[if(variables('isTraining'), 'bootstrap-training.sh', 'bootstrap-allinone.sh')]",
+    "stageCloneCommand": "[format('apt-get update -qq && apt-get install -y -qq git && rm -rf /opt/abacus-bootstrap && git clone --depth 1 --branch \"{0}\" \"{1}\" /opt/abacus-bootstrap', parameters('repoBranch'), variables('tokenizedCloneUrl'))]",
+    "workerIpList": "[if(variables('isCluster'), join(variables('workerIpsArray'), ','), '')]"
+  },
+  "resources": [
+    {
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-11-01",
+      "name": "abacus-nsg-public",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-HTTPS",
+            "properties": {
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "443"
+            }
+          },
+          {
+            "name": "Allow-HTTP-LetsEncrypt",
+            "properties": {
+              "priority": 110,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "*",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "80"
+            }
+          },
+          {
+            "name": "Allow-SSH",
+            "properties": {
+              "priority": 200,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "[parameters('sshSourceAddressPrefix')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "condition": "[variables('isCluster')]",
+      "type": "Microsoft.Network/networkSecurityGroups",
+      "apiVersion": "2023-11-01",
+      "name": "abacus-nsg-workers",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "securityRules": [
+          {
+            "name": "Allow-vLLM-from-VNet",
+            "properties": {
+              "priority": 100,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "VirtualNetwork",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "8000"
+            }
+          },
+          {
+            "name": "Allow-SSH",
+            "properties": {
+              "priority": 200,
+              "direction": "Inbound",
+              "access": "Allow",
+              "protocol": "Tcp",
+              "sourceAddressPrefix": "[parameters('sshSourceAddressPrefix')]",
+              "sourcePortRange": "*",
+              "destinationAddressPrefix": "*",
+              "destinationPortRange": "22"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "type": "Microsoft.Network/virtualNetworks",
+      "apiVersion": "2023-11-01",
+      "name": "abacus-vnet",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "addressSpace": {
+          "addressPrefixes": [
+            "10.42.0.0/16"
+          ]
+        },
+        "subnets": [
+          {
+            "name": "public",
+            "properties": {
+              "addressPrefix": "10.42.1.0/24",
+              "networkSecurityGroup": {
+                "id": "[resourceId('Microsoft.Network/networkSecurityGroups', 'abacus-nsg-public')]"
+              }
+            }
+          },
+          {
+            "name": "workers",
+            "properties": {
+              "addressPrefix": "10.42.2.0/24",
+              "networkSecurityGroup": "[if(variables('isCluster'), createObject('id', resourceId('Microsoft.Network/networkSecurityGroups', 'abacus-nsg-workers')), null())]"
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkSecurityGroups', 'abacus-nsg-public')]",
+        "[resourceId('Microsoft.Network/networkSecurityGroups', 'abacus-nsg-workers')]"
+      ]
+    },
+    {
+      "type": "Microsoft.Network/publicIPAddresses",
+      "apiVersion": "2023-11-01",
+      "name": "abacus-pip",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "sku": {
+        "name": "Standard"
+      },
+      "properties": {
+        "publicIPAllocationMethod": "Static",
+        "publicIPAddressVersion": "IPv4",
+        "dnsSettings": {
+          "domainNameLabel": "[parameters('dnsLabel')]"
+        }
+      }
+    },
+    {
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-11-01",
+      "name": "abacus-nic-public",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Dynamic",
+              "subnet": {
+                "id": "[format('{0}/subnets/public', resourceId('Microsoft.Network/virtualNetworks', 'abacus-vnet'))]"
+              },
+              "publicIPAddress": {
+                "id": "[resourceId('Microsoft.Network/publicIPAddresses', 'abacus-pip')]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/publicIPAddresses', 'abacus-pip')]",
+        "[resourceId('Microsoft.Network/virtualNetworks', 'abacus-vnet')]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "workerNics",
+        "count": "[length(range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0)))]"
+      },
+      "type": "Microsoft.Network/networkInterfaces",
+      "apiVersion": "2023-11-01",
+      "name": "[format('abacus-nic-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "ipConfigurations": [
+          {
+            "name": "ipconfig1",
+            "properties": {
+              "privateIPAllocationMethod": "Static",
+              "privateIPAddress": "[format('10.42.2.{0}', add(10, range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]))]",
+              "subnet": {
+                "id": "[format('{0}/subnets/workers', resourceId('Microsoft.Network/virtualNetworks', 'abacus-vnet'))]"
+              }
+            }
+          }
+        ]
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/virtualNetworks', 'abacus-vnet')]"
+      ]
+    },
+    {
+      "condition": "[not(variables('isCluster'))]",
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-03-01",
+      "name": "abacus-vm",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[variables('cfg').gpuVmSize]"
+        },
+        "storageProfile": {
+          "imageReference": "[if(variables('isTraining'), variables('ubuntuLtsImage'), variables('ubuntuHpcImage'))]",
+          "osDisk": {
+            "name": "abacus-vm-os",
+            "createOption": "FromImage",
+            "caching": "ReadWrite",
+            "managedDisk": {
+              "storageAccountType": "Premium_LRS"
+            },
+            "diskSizeGB": 256
+          },
+          "dataDisks": [
+            {
+              "name": "abacus-vm-data",
+              "createOption": "Empty",
+              "diskSizeGB": "[variables('cfg').dataDiskSizeGiB]",
+              "lun": 0,
+              "caching": "ReadOnly",
+              "managedDisk": {
+                "storageAccountType": "Premium_LRS"
+              }
+            }
+          ]
+        },
+        "osProfile": {
+          "computerName": "abacus",
+          "adminUsername": "[parameters('adminUsername')]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                  "keyData": "[parameters('adminSshPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public')]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public')]"
+      ]
+    },
+    {
+      "condition": "[variables('isCluster')]",
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-03-01",
+      "name": "abacus-head",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[variables('cfg').headVmSize]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('ubuntuLtsImage')]",
+          "osDisk": {
+            "name": "abacus-head-os",
+            "createOption": "FromImage",
+            "caching": "ReadWrite",
+            "managedDisk": {
+              "storageAccountType": "Premium_LRS"
+            },
+            "diskSizeGB": 128
+          },
+          "dataDisks": [
+            {
+              "name": "abacus-head-data",
+              "createOption": "Empty",
+              "diskSizeGB": "[variables('cfg').headDataDiskSizeGiB]",
+              "lun": 0,
+              "caching": "ReadOnly",
+              "managedDisk": {
+                "storageAccountType": "Premium_LRS"
+              }
+            }
+          ]
+        },
+        "osProfile": {
+          "computerName": "abacus-head",
+          "adminUsername": "[parameters('adminUsername')]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                  "keyData": "[parameters('adminSshPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public')]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', 'abacus-nic-public')]"
+      ]
+    },
+    {
+      "copy": {
+        "name": "workerVms",
+        "count": "[length(range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0)))]"
+      },
+      "type": "Microsoft.Compute/virtualMachines",
+      "apiVersion": "2024-03-01",
+      "name": "[format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
+      "location": "[parameters('location')]",
+      "tags": "[parameters('tags')]",
+      "properties": {
+        "hardwareProfile": {
+          "vmSize": "[variables('cfg').gpuVmSize]"
+        },
+        "storageProfile": {
+          "imageReference": "[variables('ubuntuHpcImage')]",
+          "osDisk": {
+            "name": "[format('abacus-worker-{0}-os', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
+            "createOption": "FromImage",
+            "caching": "ReadWrite",
+            "managedDisk": {
+              "storageAccountType": "Premium_LRS"
+            },
+            "diskSizeGB": 256
+          },
+          "dataDisks": [
+            {
+              "name": "[format('abacus-worker-{0}-data', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
+              "createOption": "Empty",
+              "diskSizeGB": "[variables('cfg').dataDiskSizeGiB]",
+              "lun": 0,
+              "caching": "ReadOnly",
+              "managedDisk": {
+                "storageAccountType": "Premium_LRS"
+              }
+            }
+          ]
+        },
+        "osProfile": {
+          "computerName": "[format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()])]",
+          "adminUsername": "[parameters('adminUsername')]",
+          "linuxConfiguration": {
+            "disablePasswordAuthentication": true,
+            "ssh": {
+              "publicKeys": [
+                {
+                  "path": "[format('/home/{0}/.ssh/authorized_keys', parameters('adminUsername'))]",
+                  "keyData": "[parameters('adminSshPublicKey')]"
+                }
+              ]
+            }
+          }
+        },
+        "networkProfile": {
+          "networkInterfaces": [
+            {
+              "id": "[resourceId('Microsoft.Network/networkInterfaces', format('abacus-nic-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]]))]"
+            }
+          ]
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Network/networkInterfaces', format('abacus-nic-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]]))]"
+      ]
+    },
+    {
+      "condition": "[not(variables('isCluster'))]",
+      "type": "Microsoft.Compute/virtualMachines/extensions",
+      "apiVersion": "2024-03-01",
+      "name": "[format('{0}/{1}', 'abacus-vm', 'abacus-bootstrap')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "publisher": "Microsoft.Azure.Extensions",
+        "type": "CustomScript",
+        "typeHandlerVersion": "2.1",
+        "autoUpgradeMinorVersion": true,
+        "protectedSettings": {
+          "commandToExecute": "[format('{0} && {1} && bash /opt/abacus-bootstrap/deploy/azure/{2} 2>&1 | tee /var/log/abacus-bootstrap.log', variables('commonEnv'), variables('stageCloneCommand'), variables('singleVmBootstrapFile'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Compute/virtualMachines', 'abacus-vm')]"
+      ]
+    },
+    {
+      "condition": "[variables('isCluster')]",
+      "type": "Microsoft.Compute/virtualMachines/extensions",
+      "apiVersion": "2024-03-01",
+      "name": "[format('{0}/{1}', 'abacus-head', 'abacus-bootstrap')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "publisher": "Microsoft.Azure.Extensions",
+        "type": "CustomScript",
+        "typeHandlerVersion": "2.1",
+        "autoUpgradeMinorVersion": true,
+        "protectedSettings": {
+          "commandToExecute": "[format('{0} && export VLLM_WORKER_IPS=\"{1}\" && {2} && bash /opt/abacus-bootstrap/deploy/azure/bootstrap-head.sh 2>&1 | tee /var/log/abacus-bootstrap.log', variables('commonEnv'), variables('workerIpList'), variables('stageCloneCommand'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Compute/virtualMachines', 'abacus-head')]",
+        "workerVms"
+      ]
+    },
+    {
+      "copy": {
+        "name": "workerVmExts",
+        "count": "[length(range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0)))]"
+      },
+      "type": "Microsoft.Compute/virtualMachines/extensions",
+      "apiVersion": "2024-03-01",
+      "name": "[format('{0}/{1}', format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]]), 'abacus-bootstrap')]",
+      "location": "[parameters('location')]",
+      "properties": {
+        "publisher": "Microsoft.Azure.Extensions",
+        "type": "CustomScript",
+        "typeHandlerVersion": "2.1",
+        "autoUpgradeMinorVersion": true,
+        "protectedSettings": {
+          "commandToExecute": "[format('{0} && {1} && bash /opt/abacus-bootstrap/deploy/azure/bootstrap-vllm-worker.sh 2>&1 | tee /var/log/abacus-bootstrap.log', variables('commonEnv'), variables('stageCloneCommand'))]"
+        }
+      },
+      "dependsOn": [
+        "[resourceId('Microsoft.Compute/virtualMachines', format('abacus-worker-{0}', range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[range(0, if(variables('isCluster'), parameters('clusterWorkerCount'), 0))[copyIndex()]]))]"
+      ]
+    }
+  ],
+  "outputs": {
+    "fqdn": {
+      "type": "string",
+      "value": "[variables('fqdn')]"
+    },
+    "url": {
+      "type": "string",
+      "value": "[format('https://{0}', variables('fqdn'))]"
+    },
+    "publicIp": {
+      "type": "string",
+      "value": "[reference(resourceId('Microsoft.Network/publicIPAddresses', 'abacus-pip'), '2023-11-01').ipAddress]"
+    },
+    "adminSshCommand": {
+      "type": "string",
+      "value": "[format('ssh {0}@{1}', parameters('adminUsername'), variables('fqdn'))]"
+    },
+    "apiSecretKey": {
+      "type": "string",
+      "metadata": {
+        "description": "The API_SECRET_KEY used by the deployment. Distribute this to Abbi / Teams / add-in clients."
+      },
+      "value": "[variables('effectiveApiSecretKey')]"
+    },
+    "deploymentTier": {
+      "type": "string",
+      "value": "[parameters('deploymentTier')]"
+    },
+    "gpuVmSize": {
+      "type": "string",
+      "value": "[variables('cfg').gpuVmSize]"
+    },
+    "workerCount": {
+      "type": "int",
+      "value": "[if(variables('isCluster'), parameters('clusterWorkerCount'), 0)]"
+    },
+    "bootstrapLogPath": {
+      "type": "string",
+      "value": "[if(variables('isTraining'), '/var/log/abacus-bootstrap.log on the VM; Ollama model pull takes ~5 min after deployment completes.', '/var/log/abacus-bootstrap.log on the VM(s); model download takes 15-30 minutes after deployment completes.')]"
+    }
+  }
+}

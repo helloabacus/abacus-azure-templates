@@ -1,0 +1,281 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/0.1.2-preview/CreateUIDefinition.MultiVm.json#",
+  "handler": "Microsoft.Azure.CreateUIDef",
+  "version": "0.1.2-preview",
+  "parameters": {
+    "config": {
+      "isWizard": true,
+      "basics": {
+        "description": "**Abacus Server** — Self-hosted LLM (LLaMA 3.1 70B) + RAG. Deploys entirely into your Azure tenant. No data leaves your subscription.\n\nChoose a sizing tier on the next step. **Production (default) targets ~500 concurrent users.** Use the **Training** tier (CPU-only, ~$300/mo) for tech-support enablement only — it is not suitable for real workloads."
+      }
+    },
+    "basics": [],
+    "steps": [
+      {
+        "name": "sizing",
+        "label": "Sizing",
+        "subLabel": {
+          "preValidation": "Pick a tier",
+          "postValidation": "Done"
+        },
+        "elements": [
+          {
+            "name": "deploymentTier",
+            "type": "Microsoft.Common.OptionsGroup",
+            "label": "Deployment tier",
+            "defaultValue": "Production (8x H100, ~500 CCU)",
+            "toolTip": "Training is CPU-only for tech-support enablement (NOT real workloads). Pilot is for POC/dev. Production is the recommended default. Cluster scales beyond 500 CCU.",
+            "constraints": {
+              "allowedValues": [
+                {
+                  "label": "Training (CPU-only, Ollama, ~$300/mo) — NOT for production",
+                  "value": "training"
+                },
+                {
+                  "label": "Pilot (2x A100, ~50 CCU)",
+                  "value": "pilot"
+                },
+                {
+                  "label": "Production (8x H100, ~500 CCU)",
+                  "value": "production"
+                },
+                {
+                  "label": "Cluster (head + N x 8x H100, 500+ CCU)",
+                  "value": "cluster"
+                }
+              ],
+              "required": true
+            },
+            "visible": true
+          },
+          {
+            "name": "clusterWorkerCount",
+            "type": "Microsoft.Common.Slider",
+            "min": 1,
+            "max": 8,
+            "label": "Cluster worker count (vLLM nodes)",
+            "subLabel": "workers",
+            "defaultValue": 2,
+            "showStepMarkers": true,
+            "toolTip": "Number of ND96isr_H100_v5 worker VMs. Each runs a full TP=8 vLLM replica behind round-robin load balancing.",
+            "constraints": {
+              "required": true
+            },
+            "visible": "[equals(steps('sizing').deploymentTier, 'cluster')]"
+          },
+          {
+            "name": "trainingInfo",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": "[equals(steps('sizing').deploymentTier, 'training')]",
+            "options": {
+              "icon": "Warning",
+              "text": "Training tier is CPU-only (Standard_D8s_v5, 8 vCPU / 32 GB RAM) and serves a tiny model (phi3:mini ~ 2 GB) via Ollama. Suitable ONLY for tech-support enablement labs and demos — answer latency is 10-60 seconds per query and accuracy is far below the GPU tiers. No HF token or GPU quota required. The Hugging Face Token field below can be left blank for this tier."
+            }
+          },
+          {
+            "name": "tierInfo",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": "[equals(steps('sizing').deploymentTier, 'production')]",
+            "options": {
+              "icon": "Info",
+              "text": "Production tier provisions 1x Standard_ND96isr_H100_v5 (8x H100 80GB NVSwitch). Requires 96 vCPU quota in the NDasrH100v5 family. Hourly cost is high — see the deployment guide for cost-control patterns."
+            }
+          },
+          {
+            "name": "clusterInfo",
+            "type": "Microsoft.Common.InfoBox",
+            "visible": "[equals(steps('sizing').deploymentTier, 'cluster')]",
+            "options": {
+              "icon": "Warning",
+              "text": "Cluster tier provisions 1 CPU head VM (Standard_D16s_v5) + N worker VMs (Standard_ND96isr_H100_v5). Each worker requires 96 vCPU quota in NDasrH100v5. Total cost scales linearly with worker count."
+            }
+          }
+        ]
+      },
+      {
+        "name": "network",
+        "label": "Network & DNS",
+        "elements": [
+          {
+            "name": "dnsLabel",
+            "type": "Microsoft.Common.TextBox",
+            "label": "DNS label",
+            "toolTip": "The first part of the public hostname. Final FQDN: <label>.<region>.cloudapp.azure.com",
+            "defaultValue": "",
+            "constraints": {
+              "required": true,
+              "regex": "^[a-z][a-z0-9-]{2,49}$",
+              "validationMessage": "3-50 chars, lowercase letters, numbers, hyphens. Must start with a letter."
+            }
+          },
+          {
+            "name": "letsencryptEmail",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Let's Encrypt email",
+            "toolTip": "Used for TLS certificate registration and expiry notifications.",
+            "constraints": {
+              "required": true,
+              "regex": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$",
+              "validationMessage": "Enter a valid email address."
+            }
+          },
+          {
+            "name": "sshSourceAddressPrefix",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Allowed SSH source (CIDR)",
+            "defaultValue": "*",
+            "toolTip": "Restrict SSH to this CIDR. Use * to allow all (NOT recommended for production).",
+            "constraints": {
+              "required": true
+            }
+          }
+        ]
+      },
+      {
+        "name": "credentials",
+        "label": "Credentials",
+        "elements": [
+          {
+            "name": "adminUsername",
+            "type": "Microsoft.Compute.UserNameTextBox",
+            "label": "Admin username",
+            "defaultValue": "azureuser",
+            "toolTip": "Linux admin username for SSH.",
+            "constraints": {
+              "required": true
+            },
+            "osPlatform": "Linux"
+          },
+          {
+            "name": "adminSshPublicKey",
+            "type": "Microsoft.Compute.CredentialsCombo",
+            "label": {
+              "authenticationType": "Authentication type",
+              "sshPublicKey": "SSH public key"
+            },
+            "toolTip": {
+              "sshPublicKey": "Paste your ssh-rsa or ssh-ed25519 public key."
+            },
+            "constraints": {
+              "required": true
+            },
+            "options": {
+              "hideConfirmation": true,
+              "hidePassword": true
+            },
+            "osPlatform": "Linux"
+          },
+          {
+            "name": "hfToken",
+            "type": "Microsoft.Common.PasswordBox",
+            "label": {
+              "password": "Hugging Face token",
+              "confirmPassword": "Confirm Hugging Face token"
+            },
+            "toolTip": "Required to download LLaMA 3.1 model weights for Pilot/Production/Cluster tiers. Create at https://huggingface.co/settings/tokens. Must have access to meta-llama/Llama-3.1-70B-Instruct. NOT required for the Training tier (Ollama uses its own model registry).",
+            "constraints": {
+              "required": "[not(equals(steps('sizing').deploymentTier, 'training'))]",
+              "regex": "^(hf_[A-Za-z0-9]{20,})?$",
+              "validationMessage": "Should start with 'hf_' followed by your token (or leave blank for the Training tier)."
+            },
+            "options": {
+              "hideConfirmation": true
+            }
+          },
+          {
+            "name": "githubToken",
+            "type": "Microsoft.Common.PasswordBox",
+            "label": {
+              "password": "GitHub PAT (optional)",
+              "confirmPassword": "Confirm GitHub PAT"
+            },
+            "toolTip": "Only required if the abacus-server repo is private. Fine-grained PAT with read access to the repo.",
+            "constraints": {
+              "required": false
+            },
+            "options": {
+              "hideConfirmation": true
+            }
+          },
+          {
+            "name": "apiSecretKey",
+            "type": "Microsoft.Common.PasswordBox",
+            "label": {
+              "password": "API_SECRET_KEY (optional)",
+              "confirmPassword": "Confirm API_SECRET_KEY"
+            },
+            "toolTip": "Pre-existing shared secret to reuse from another deployment. Leave blank to auto-generate (shown in deployment outputs).",
+            "constraints": {
+              "required": false
+            },
+            "options": {
+              "hideConfirmation": true
+            }
+          }
+        ]
+      },
+      {
+        "name": "advanced",
+        "label": "Advanced",
+        "elements": [
+          {
+            "name": "llmModel",
+            "type": "Microsoft.Common.TextBox",
+            "label": "LLM model",
+            "defaultValue": "meta-llama/Llama-3.1-70B-Instruct",
+            "toolTip": "Hugging Face model id. Must fit in the chosen GPU VRAM.",
+            "constraints": {
+              "required": true
+            }
+          },
+          {
+            "name": "maxModelLen",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Max model context length",
+            "defaultValue": "32768",
+            "constraints": {
+              "required": true,
+              "regex": "^[0-9]{4,6}$",
+              "validationMessage": "Integer (e.g. 16384, 32768)."
+            }
+          },
+          {
+            "name": "repoBranch",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Repo branch",
+            "defaultValue": "main",
+            "constraints": {
+              "required": true
+            }
+          },
+          {
+            "name": "repoUrl",
+            "type": "Microsoft.Common.TextBox",
+            "label": "Repo URL",
+            "defaultValue": "https://github.com/helloabacus/abacus-server.git",
+            "constraints": {
+              "required": true
+            }
+          }
+        ]
+      }
+    ],
+    "outputs": {
+      "location": "[location()]",
+      "deploymentTier": "[steps('sizing').deploymentTier]",
+      "clusterWorkerCount": "[if(equals(steps('sizing').deploymentTier, 'cluster'), steps('sizing').clusterWorkerCount, 1)]",
+      "dnsLabel": "[steps('network').dnsLabel]",
+      "letsencryptEmail": "[steps('network').letsencryptEmail]",
+      "sshSourceAddressPrefix": "[steps('network').sshSourceAddressPrefix]",
+      "adminUsername": "[steps('credentials').adminUsername]",
+      "adminSshPublicKey": "[steps('credentials').adminSshPublicKey.sshPublicKey]",
+      "hfToken": "[steps('credentials').hfToken]",
+      "githubToken": "[steps('credentials').githubToken]",
+      "apiSecretKey": "[steps('credentials').apiSecretKey]",
+      "llmModel": "[steps('advanced').llmModel]",
+      "maxModelLen": "[int(steps('advanced').maxModelLen)]",
+      "repoBranch": "[steps('advanced').repoBranch]",
+      "repoUrl": "[steps('advanced').repoUrl]"
+    }
+  }
+}
